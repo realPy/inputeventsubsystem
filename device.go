@@ -39,8 +39,9 @@ func (a *AbsInfo) Unpack(data []byte) {
 
 type Device struct {
 	Fn              string   // path to input device (devnode)
-	File            *os.File // an open file handle to the input device
+	File            *os.File // an open file handle to the input device (pollable: do not call Fd, it sets the fd blocking)
 	fd              int
+	rawconn         syscall.RawConn
 	DriverVersion   uint32
 	bus             uint16
 	VendorID        uint16
@@ -55,12 +56,12 @@ type Device struct {
 	errorchan       chan error
 	stopped         int32
 
-	// the fd is closed once: by Close when no reader runs, otherwise by the last reader that stops
-	// (a fd closed while a reader still uses it could be reused by another file)
+	// the reads wait in the netpoller of Go: no P is kept by a blocked read, the goroutine woken by
+	// a batch runs at once (a blocking read kept the P, the woken goroutine waited for sysmon, up to
+	// 10 ms). Close wakes the reads, and the runtime closes the fd once no read uses it.
 	mu      sync.Mutex
 	readers int
 	closed  bool
-	fdOpen  bool
 	// closed by Close: a reader blocked on its channel gives up the batch
 	stop chan struct{}
 	// closed when the device is closed and its readers stopped (tests)
@@ -77,15 +78,14 @@ func Open(devnode string, buffersize int) (*Device, error) {
 	var dev Device
 	dev.Fn = devnode
 
-	// blocking reads: one syscall per batch of events, Close wakes them with EVIOCREVOKE
-	f, err := unix.Open(dev.Fn, syscall.O_CLOEXEC|syscall.O_RDWR, 0666)
+	// non blocking: the file is registered in the netpoller (os.NewFile)
+	f, err := unix.Open(dev.Fn, syscall.O_CLOEXEC|syscall.O_RDWR|syscall.O_NONBLOCK, 0666)
 
 	if err != nil {
 		return nil, err
 	}
 
 	dev.fd = f
-	dev.fdOpen = true
 	dev.stop = make(chan struct{})
 	dev.readersDone = make(chan struct{})
 
@@ -177,7 +177,26 @@ func Open(devnode string, buffersize int) (*Device, error) {
 		}
 	}
 
+	dev.File = os.NewFile(uintptr(dev.fd), dev.Fn)
+	if dev.rawconn, err = dev.File.SyscallConn(); err != nil {
+		dev.File.Close()
+		return nil, err
+	}
+
 	return &dev, nil
+}
+
+// control runs f on the fd, which the runtime keeps open meanwhile (no reuse by another file
+// after a Close).
+func (dev *Device) control(f func(fd int) error) error {
+	if dev.rawconn == nil { // not opened with Open
+		return f(dev.fd)
+	}
+	var ferr error
+	if err := dev.rawconn.Control(func(fd uintptr) { ferr = f(int(fd)) }); err != nil {
+		return err
+	}
+	return ferr
 }
 
 func (dev *Device) Error() <-chan error {
@@ -196,34 +215,32 @@ func (dev *Device) startReader() bool {
 	return true
 }
 
-// stopReader: the last reader of a closed device closes the fd.
+// stopReader: the last reader of a closed device signals readersDone.
 func (dev *Device) stopReader() {
 	dev.mu.Lock()
 	defer dev.mu.Unlock()
 	dev.readers--
 	if dev.readers == 0 && dev.closed {
-		dev.closeFd()
 		close(dev.readersDone)
 	}
 }
 
-// closeFd closes the fd once (mu locked).
-func (dev *Device) closeFd() error {
-	if !dev.fdOpen {
-		return nil
+// read reads a batch: in the netpoller with Open, a plain read otherwise.
+func (dev *Device) read(data []byte) (int, error) {
+	if dev.File == nil {
+		return unix.Read(dev.fd, data)
 	}
-	dev.fdOpen = false
-	return syscall.Close(dev.fd)
+	return dev.File.Read(data)
 }
 
-// readLoop reads the events until the device is closed or fails: one blocking read per batch.
+// readLoop reads the events until the device is closed or fails: one read per batch.
 func (dev *Device) readLoop(buffer func() []byte, send func(data []byte), release func()) {
 	defer dev.stopReader()
 	defer release()
 
 	for {
 		data := buffer()
-		n, err := unix.Read(dev.fd, data)
+		n, err := dev.read(data)
 
 		if atomic.LoadInt32(&dev.stopped) == 1 {
 			return
@@ -289,7 +306,7 @@ func (dev *Device) Read() chan []*Event {
 }
 
 func (dev *Device) Grab(state bool) error {
-	return IoctlInputGrab(dev.fd, state)
+	return dev.control(func(fd int) error { return IoctlInputGrab(fd, state) })
 }
 
 func (dev *Device) StopRead() {
@@ -307,8 +324,8 @@ func (dev *Device) UnsafeReadDone(events []Event) {
 	eventPoolUnsafe.Put((*[deviceinputeventsize * 64]byte)(unsafe.Pointer(&events[0])))
 }
 
-// Close stops the readers and closes the device. A reader blocked in read is woken by EVIOCREVOKE
-// (linux 3.12 and later), then closes the fd itself.
+// Close stops the readers and closes the device. A read in progress is woken by the runtime, which
+// closes the fd once no read uses it.
 func (dev *Device) Close() error {
 	dev.mu.Lock()
 	defer dev.mu.Unlock()
@@ -324,9 +341,11 @@ func (dev *Device) Close() error {
 
 	if dev.readers == 0 {
 		close(dev.readersDone)
-		return dev.closeFd()
 	}
-	return IoctlInputRevoke(dev.fd)
+	if dev.File == nil {
+		return syscall.Close(dev.fd)
+	}
+	return dev.File.Close()
 }
 
 func (dev *Device) KeysState() ([]byte, error) {
@@ -334,7 +353,7 @@ func (dev *Device) KeysState() ([]byte, error) {
 	var keybits []byte
 	var err error
 
-	if keybits, err = IoctlInputKey(dev.fd); err == nil {
+	if err = dev.control(func(fd int) (e error) { keybits, e = IoctlInputKey(fd); return }); err == nil {
 		return keybits, nil
 	}
 
@@ -347,7 +366,7 @@ func (dev *Device) LesdsState() ([]byte, error) {
 	var ledsbits []byte
 	var err error
 
-	if ledsbits, err = IoctlLeds(dev.fd); err == nil {
+	if err = dev.control(func(fd int) (e error) { ledsbits, e = IoctlLeds(fd); return }); err == nil {
 		return ledsbits, nil
 	}
 
@@ -361,7 +380,7 @@ func (dev *Device) AbsState(abscode int) (AbsInfo, error) {
 	var absinfobits []byte
 	var err error
 
-	if absinfobits, err = IoctlInputAbs(dev.fd, abscode); err == nil {
+	if err = dev.control(func(fd int) (e error) { absinfobits, e = IoctlInputAbs(fd, abscode); return }); err == nil {
 		var a AbsInfo
 
 		a.Unpack(absinfobits[:])
@@ -373,21 +392,27 @@ func (dev *Device) AbsState(abscode int) (AbsInfo, error) {
 
 }
 func (dev *Device) IoCtl(name uintptr, data unsafe.Pointer) error {
-	var err error
-	if errno := ioctl(uintptr(dev.fd), name, data); errno != 0 {
-		err = errno
-	}
-	return err
+	return dev.control(func(fd int) error {
+		if errno := ioctl(uintptr(fd), name, data); errno != 0 {
+			return errno
+		}
+		return nil
+	})
 }
 
 func (dev *Device) Write(data []byte) (int, error) {
-	return unix.Write(dev.fd, data)
+	if dev.File == nil {
+		return unix.Write(dev.fd, data)
+	}
+	return dev.File.Write(data)
 }
 
 func (dev *Device) Sync() error {
-	return syscall.Fsync(dev.fd)
+	return dev.control(syscall.Fsync)
 }
 
 func (dev *Device) GetScanCode(code uint16) (uint16, error) {
-	return IoctlGetScanCode(dev.fd, code)
+	var sc uint16
+	err := dev.control(func(fd int) (e error) { sc, e = IoctlGetScanCode(fd, code); return })
+	return sc, err
 }
