@@ -119,6 +119,11 @@ func IoctlInputGrab(fd int, acquire bool) error {
 	return unix.IoctlSetInt(fd, C.EVIOCGRAB, 0)
 }
 
+// IoctlInputRevoke revokes the access to the device: the reads in progress return ENODEV.
+func IoctlInputRevoke(fd int) error {
+	return unix.IoctlSetInt(fd, C.EVIOCREVOKE, 0)
+}
+
 func IoctlInputBit(fd int, min, max int) ([]byte, error) {
 
 	var databits []byte = make([]byte, (max/8)+1)

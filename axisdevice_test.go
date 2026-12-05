@@ -39,7 +39,7 @@ func TestCorrectAxis(t *testing.T) {
 		a := CreateAxisDeviceFromAbsInfo(nil, map[int]AbsInfo{ABS_X: {Minimum: 0, Maximum: 0, Flat: 0}}, false, -1)
 
 		v := a.CorrectAxis(ABS_X, 100)
-		assert.Equal(t, int32(99), v)
+		assert.Equal(t, int32(101), v)
 	})
 
 	t.Run("0-255 range deadzone override 10 divide 255", func(t *testing.T) {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -52,6 +54,17 @@ type Device struct {
 	unsafeeventchan chan []Event
 	errorchan       chan error
 	stopped         int32
+
+	// the fd is closed once: by Close when no reader runs, otherwise by the last reader that stops
+	// (a fd closed while a reader still uses it could be reused by another file)
+	mu      sync.Mutex
+	readers int
+	closed  bool
+	fdOpen  bool
+	// closed by Close: a reader blocked on its channel gives up the batch
+	stop chan struct{}
+	// closed when the device is closed and its readers stopped (tests)
+	readersDone chan struct{}
 }
 
 func (e *Device) String() string {
@@ -64,13 +77,17 @@ func Open(devnode string, buffersize int) (*Device, error) {
 	var dev Device
 	dev.Fn = devnode
 
-	f, err := unix.Open(dev.Fn, syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_RDWR, 0666)
+	// blocking reads: one syscall per batch of events, Close wakes them with EVIOCREVOKE
+	f, err := unix.Open(dev.Fn, syscall.O_CLOEXEC|syscall.O_RDWR, 0666)
 
 	if err != nil {
 		return nil, err
 	}
 
 	dev.fd = f
+	dev.fdOpen = true
+	dev.stop = make(chan struct{})
+	dev.readersDone = make(chan struct{})
 
 	if dev.DriverVersion, err = IoctlInputVersion(dev.fd); err != nil {
 
@@ -168,92 +185,106 @@ func (dev *Device) Error() <-chan error {
 	return dev.errorchan
 }
 
-func (dev *Device) UnsafeRead() chan []Event {
+// startReader registers a reader, false when the device is already closed.
+func (dev *Device) startReader() bool {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	if dev.closed {
+		return false
+	}
+	dev.readers++
+	return true
+}
 
-	go func() {
-		//var events [deviceinputeventsize * 64]byte
-		events := eventPoolUnsafe.Get().(*[deviceinputeventsize * 64]byte)
-		for {
+// stopReader: the last reader of a closed device closes the fd.
+func (dev *Device) stopReader() {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	dev.readers--
+	if dev.readers == 0 && dev.closed {
+		dev.closeFd()
+		close(dev.readersDone)
+	}
+}
 
-			rFdSet := &unix.FdSet{}
-			fd := int(dev.fd)
-			rFdSet.Set(fd)
+// closeFd closes the fd once (mu locked).
+func (dev *Device) closeFd() error {
+	if !dev.fdOpen {
+		return nil
+	}
+	dev.fdOpen = false
+	return syscall.Close(dev.fd)
+}
 
-			t := unix.Timespec{Sec: 1 /*sec*/, Nsec: 0 /*usec*/}
+// readLoop reads the events until the device is closed or fails: one blocking read per batch.
+func (dev *Device) readLoop(buffer func() []byte, send func(data []byte), release func()) {
+	defer dev.stopReader()
+	defer release()
 
-			if _, err := unix.Pselect(fd+1, rFdSet, nil, nil, &t, nil); err == nil {
+	for {
+		data := buffer()
+		n, err := unix.Read(dev.fd, data)
 
-				if n, err := unix.Read(fd, events[:]); err == nil {
-					p := UnsafeUnpackDeviceInputEvents(events[0:n])
-					dev.unsafeeventchan <- p
-					events = eventPoolUnsafe.Get().(*[deviceinputeventsize * 64]byte)
-
-				} else {
-
-					if err != syscall.EWOULDBLOCK {
-						select {
-						case dev.errorchan <- err:
-
-						case <-time.After(time.Duration(100) * time.Millisecond):
-						}
-						return
-					}
-
-				}
-
-			}
-
-			if atomic.LoadInt32(&dev.stopped) == 1 {
-				return
-			}
-
+		if atomic.LoadInt32(&dev.stopped) == 1 {
+			return
 		}
 
-	}()
+		switch {
+		case err == nil && n > 0:
+			send(data[:n])
+		case err == syscall.EINTR || err == syscall.EAGAIN:
+		default:
+			if err == nil {
+				err = io.EOF
+			}
+			select {
+			case dev.errorchan <- err:
+			case <-time.After(time.Duration(100) * time.Millisecond):
+			}
+			return
+		}
+	}
+}
+
+func (dev *Device) UnsafeRead() chan []Event {
+	if !dev.startReader() {
+		return dev.unsafeeventchan
+	}
+
+	// a buffer of the pool is given with each batch and comes back with UnsafeReadDone
+	events := eventPoolUnsafe.Get().(*[deviceinputeventsize * 64]byte)
+	go dev.readLoop(
+		func() []byte { return events[:] },
+		func(data []byte) {
+			select {
+			case dev.unsafeeventchan <- UnsafeUnpackDeviceInputEvents(data):
+				events = eventPoolUnsafe.Get().(*[deviceinputeventsize * 64]byte)
+			case <-dev.stop:
+			}
+		},
+		func() { eventPoolUnsafe.Put(events) },
+	)
 	return dev.unsafeeventchan
 }
 
 func (dev *Device) Read() chan []*Event {
+	if !dev.startReader() {
+		return dev.eventchan
+	}
 
-	go func() {
-		var events [deviceinputeventsize * 64]byte
-
-		for {
-
-			rFdSet := &unix.FdSet{}
-			fd := int(dev.fd)
-			rFdSet.Set(fd)
-
-			t := unix.Timespec{Sec: 1 /*sec*/, Nsec: 0 /*usec*/}
-
-			if _, err := unix.Pselect(fd+1, rFdSet, nil, nil, &t, nil); err == nil {
-
-				if n, err := unix.Read(fd, events[:]); err == nil {
-					p := UnpackDeviceInputEvents(events[0:n])
-					dev.eventchan <- p
-
-				} else {
-
-					if err != syscall.EWOULDBLOCK {
-						select {
-						case dev.errorchan <- err:
-
-						case <-time.After(time.Duration(100) * time.Millisecond):
-						}
-						return
-					}
-
-				}
-
+	var events [deviceinputeventsize * 64]byte
+	go dev.readLoop(
+		func() []byte { return events[:] },
+		func(data []byte) {
+			p := UnpackDeviceInputEvents(data)
+			select {
+			case dev.eventchan <- p:
+			case <-dev.stop:
+				dev.ReadDone(p)
 			}
-
-			if atomic.LoadInt32(&dev.stopped) == 1 {
-				return
-			}
-
-		}
-
-	}()
+		},
+		func() {},
+	)
 	return dev.eventchan
 }
 
@@ -276,9 +307,26 @@ func (dev *Device) UnsafeReadDone(events []Event) {
 	eventPoolUnsafe.Put((*[deviceinputeventsize * 64]byte)(unsafe.Pointer(&events[0])))
 }
 
+// Close stops the readers and closes the device. A reader blocked in read is woken by EVIOCREVOKE
+// (linux 3.12 and later), then closes the fd itself.
 func (dev *Device) Close() error {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	if dev.closed {
+		return nil
+	}
+	dev.closed = true
 	atomic.StoreInt32(&dev.stopped, 1)
-	return syscall.Close(dev.fd)
+	if dev.stop == nil { // not opened with Open
+		return nil
+	}
+	close(dev.stop)
+
+	if dev.readers == 0 {
+		close(dev.readersDone)
+		return dev.closeFd()
+	}
+	return IoctlInputRevoke(dev.fd)
 }
 
 func (dev *Device) KeysState() ([]byte, error) {
